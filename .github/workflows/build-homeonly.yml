@@ -1,5 +1,7 @@
 name: Build home-streaming-only binary
 on: workflow_dispatch
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -77,3 +79,13 @@ jobs:
         with:
           name: webrtc_stream-homeonly
           path: zig-out/bin/webrtc_stream
+
+      - name: Publish as a release (downloadable without Actions storage)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp zig-out/bin/webrtc_stream webrtc_stream.aarch64
+          gh release create "homeonly-${{ github.run_number }}" webrtc_stream.aarch64 \
+            --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "Home streaming only build ${{ github.run_number }}" \
+            --notes "GreenOvercast with cloud gaming made optional (Xbox console streaming only)."
