@@ -67,6 +67,120 @@ jobs:
                   }''')
           print("patched OK")
 
+      - name: Stick drift fix (calibrated center + deadzone) and full-screen video modes
+        shell: python
+        run: |
+          import pathlib
+
+          def patch(path, old, new):
+              p = pathlib.Path(path)
+              text = p.read_text()
+              assert text.count(old) == 1, f"patch target not found exactly once in {path}: {old[:60]!r}"
+              p.write_text(text.replace(old, new))
+
+          ctl = "src/input/controller.zig"
+          patch(ctl, r'''    guide_chord: guide_chord.State = .{},
+              pressed_buttons: u32 = 0,
+          };''', r'''    guide_chord: guide_chord.State = .{},
+              pressed_buttons: u32 = 0,
+              stick_center: [4]i32 = .{ 0, 0, 0, 0 },
+              stick_calibrated: bool = false,
+          };''')
+
+          patch(ctl, r'''    input.pressed_buttons = 0;
+              const name = c.SDL_GameControllerName(next);''', r'''    input.pressed_buttons = 0;
+              input.stick_calibrated = false;
+              const name = c.SDL_GameControllerName(next);''')
+
+          patch(ctl, r'''fn trigger(input: *const Input, value: c.SDL_GameControllerAxis) u16 {''', r'''// Handheld analog sticks (R36S/R36H) rarely rest at exactly 0, and the raw offset was sent
+          // straight to the console, so characters drifted. Measure the rest position when streaming
+          // starts, subtract it, and apply a radial deadzone (GREENOVERCAST_STICK_DEADZONE, percent).
+          fn stickDeadzone() i32 {
+              const percent: i32 = if (std.posix.getenv("GREENOVERCAST_STICK_DEADZONE")) |value|
+                  std.fmt.parseInt(i32, value, 10) catch 15
+              else
+                  15;
+              return @divTrunc(std.math.clamp(percent, 0, 90) * 32767, 100);
+          }
+
+          fn calibrateSticks(handle: *Input) void {
+              const axes = [4]c.SDL_GameControllerAxis{
+                  c.SDL_CONTROLLER_AXIS_LEFTX,  c.SDL_CONTROLLER_AXIS_LEFTY,
+                  c.SDL_CONTROLLER_AXIS_RIGHTX, c.SDL_CONTROLLER_AXIS_RIGHTY,
+              };
+              for (axes, 0..) |value, index| {
+                  const rest: i32 = axis(handle, value);
+                  // A stick that is being held is not at rest; don't treat it as the center.
+                  handle.stick_center[index] = if (rest > -12000 and rest < 12000) rest else 0;
+              }
+              handle.stick_calibrated = true;
+              std.debug.print("Stick rest position: left {d},{d} right {d},{d} (deadzone {d})\n", .{
+                  handle.stick_center[0], handle.stick_center[1],
+                  handle.stick_center[2], handle.stick_center[3],
+                  stickDeadzone(),
+              });
+          }
+
+          fn toAxis(value: f32) i16 {
+              return @intFromFloat(std.math.clamp(@round(value), -32767.0, 32767.0));
+          }
+
+          fn stick(
+              handle: *const Input,
+              x_axis: c.SDL_GameControllerAxis,
+              y_axis: c.SDL_GameControllerAxis,
+              center_x: i32,
+              center_y: i32,
+          ) [2]i16 {
+              const dx: f32 = @floatFromInt(@as(i32, axis(handle, x_axis)) - center_x);
+              const dy: f32 = @floatFromInt(@as(i32, axis(handle, y_axis)) - center_y);
+              const magnitude = @sqrt(dx * dx + dy * dy);
+              const dead: f32 = @floatFromInt(stickDeadzone());
+              if (magnitude <= dead or magnitude < 1.0) return .{ 0, 0 };
+              const scaled = @min((magnitude - dead) / (32767.0 - dead), 1.0);
+              const factor = scaled * 32767.0 / magnitude;
+              return .{ toAxis(dx * factor), toAxis(dy * factor) };
+          }
+
+          fn trigger(input: *const Input, value: c.SDL_GameControllerAxis) u16 {''')
+
+          patch(ctl, r'''    const raw_left_y = axis(handle, c.SDL_CONTROLLER_AXIS_LEFTY);
+              const raw_right_y = axis(handle, c.SDL_CONTROLLER_AXIS_RIGHTY);
+              output.* = .{
+                  .buttons = buttons,
+                  .left_x = axis(handle, c.SDL_CONTROLLER_AXIS_LEFTX),
+                  .left_y = if (raw_left_y == std.math.minInt(i16)) std.math.maxInt(i16) else -raw_left_y,
+                  .right_x = axis(handle, c.SDL_CONTROLLER_AXIS_RIGHTX),
+                  .right_y = if (raw_right_y == std.math.minInt(i16)) std.math.maxInt(i16) else -raw_right_y,''', r'''    if (!handle.stick_calibrated) calibrateSticks(handle);
+              const left = stick(handle, c.SDL_CONTROLLER_AXIS_LEFTX, c.SDL_CONTROLLER_AXIS_LEFTY, handle.stick_center[0], handle.stick_center[1]);
+              const right = stick(handle, c.SDL_CONTROLLER_AXIS_RIGHTX, c.SDL_CONTROLLER_AXIS_RIGHTY, handle.stick_center[2], handle.stick_center[3]);
+              output.* = .{
+                  .buttons = buttons,
+                  .left_x = left[0],
+                  .left_y = -left[1],
+                  .right_x = right[0],
+                  .right_y = -right[1],''')
+
+          # GREENOVERCAST_VIDEO_SCALE: fit (letterbox, original), stretch (fill screen), zoom (fill, crop sides)
+          patch("src/media/video/video_pipeline.zig", r'''    var destination = c.SDL_Rect{ .x = 0, .y = 0, .w = output_width, .h = output_height };
+              if (@as(i64, output_width) * source.h > @as(i64, output_height) * source.w) {''', r'''    var destination = c.SDL_Rect{ .x = 0, .y = 0, .w = output_width, .h = output_height };
+              const scale_mode: []const u8 = std.posix.getenv("GREENOVERCAST_VIDEO_SCALE") orelse "fit";
+              if (output_width <= 0 or output_height <= 0 or source.w <= 0 or source.h <= 0) {
+                  // Nothing sensible to compute; draw to the full output.
+              } else if (std.mem.eql(u8, scale_mode, "stretch")) {
+                  // Fill the whole screen; the picture is squeezed to the display's shape.
+              } else if (std.mem.eql(u8, scale_mode, "zoom")) {
+                  // Fill the whole screen without distortion by cropping the stream's edges.
+                  if (@as(i64, output_width) * source.h > @as(i64, output_height) * source.w) {
+                      source.h = @divTrunc(source.w * output_height, output_width);
+                      source.y = @divTrunc(pipeline.texture_height - source.h, 2);
+                  } else {
+                      source.w = @divTrunc(source.h * output_width, output_height);
+                      source.x = @divTrunc(pipeline.texture_width - source.w, 2);
+                  }
+              } else if (@as(i64, output_width) * source.h > @as(i64, output_height) * source.w) {''')
+          print("drift + scale patches OK")
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
