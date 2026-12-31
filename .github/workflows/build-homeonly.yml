@@ -95,8 +95,21 @@ jobs:
           patch(ctl, r'''fn trigger(input: *const Input, value: c.SDL_GameControllerAxis) u16 {''', r'''// Handheld analog sticks (R36S/R36H) rarely rest at exactly 0, and the raw offset was sent
           // straight to the console, so characters drifted. Measure the rest position when streaming
           // starts, subtract it, and apply a radial deadzone (GREENOVERCAST_STICK_DEADZONE, percent).
+          // libc getenv (not std.posix.getenv) so values changed in the Settings menu via setenv apply live.
+          extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+          fn tuning(name: [*:0]const u8) ?[]const u8 {
+              const value = getenv(name) orelse return null;
+              return std.mem.span(value);
+          }
+
+          fn xboxButtonLayout() bool {
+              const value = tuning("GREENOVERCAST_BUTTON_LAYOUT") orelse return false;
+              return std.mem.eql(u8, value, "xbox");
+          }
+
           fn stickDeadzone() i32 {
-              const percent: i32 = if (std.posix.getenv("GREENOVERCAST_STICK_DEADZONE")) |value|
+              const percent: i32 = if (tuning("GREENOVERCAST_STICK_DEADZONE")) |value|
                   std.fmt.parseInt(i32, value, 10) catch 15
               else
                   15;
@@ -164,7 +177,7 @@ jobs:
           # GREENOVERCAST_VIDEO_SCALE: fit (letterbox, original), stretch (fill screen), zoom (fill, crop sides)
           patch("src/media/video/video_pipeline.zig", r'''    var destination = c.SDL_Rect{ .x = 0, .y = 0, .w = output_width, .h = output_height };
               if (@as(i64, output_width) * source.h > @as(i64, output_height) * source.w) {''', r'''    var destination = c.SDL_Rect{ .x = 0, .y = 0, .w = output_width, .h = output_height };
-              const scale_mode: []const u8 = std.posix.getenv("GREENOVERCAST_VIDEO_SCALE") orelse "fit";
+              const scale_mode: []const u8 = if (videoGetenv("GREENOVERCAST_VIDEO_SCALE")) |value| std.mem.span(value) else "fit";
               if (output_width <= 0 or output_height <= 0 or source.w <= 0 or source.h <= 0) {
                   // Nothing sensible to compute; draw to the full output.
               } else if (std.mem.eql(u8, scale_mode, "stretch")) {
@@ -179,7 +192,169 @@ jobs:
                       source.x = @divTrunc(pipeline.texture_width - source.w, 2);
                   }
               } else if (@as(i64, output_width) * source.h > @as(i64, output_height) * source.w) {''')
+          vp = pathlib.Path("src/media/video/video_pipeline.zig")
+          text = vp.read_text()
+          assert text.startswith('const std = @import("std");\n')
+          vp.write_text(text.replace('const std = @import("std");\n',
+              'const std = @import("std");\nextern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;\n'
+              'fn videoGetenv(name: [*:0]const u8) ?[*:0]const u8 {\n    return getenv(name);\n}\n', 1))
           print("drift + scale patches OK")
+
+      - name: Xbox button layout + in-app settings (picture, stick deadzone, button layout)
+        shell: python
+        run: |
+          import pathlib
+
+          def patch(path, old, new):
+              p = pathlib.Path(path)
+              text = p.read_text()
+              assert text.count(old) == 1, f"patch target not found exactly once in {path}: {old[:60]!r}"
+              p.write_text(text.replace(old, new))
+
+          # --- Controller: "xbox" layout = face buttons by position (top=Y, left=X) and
+          # L1/R1 <-> L2/R2 swapped so the outer shoulder buttons are the triggers.
+          ctl = "src/input/controller.zig"
+          patch(ctl, r'''    if (!handle.stick_calibrated) calibrateSticks(handle);''', r'''    var left_trigger = trigger(handle, c.SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+              var right_trigger = trigger(handle, c.SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+              if (xboxButtonLayout()) {
+                  const bit_x: u32 = c.GO_CONTROLLER_BUTTON_X;
+                  const bit_y: u32 = c.GO_CONTROLLER_BUTTON_Y;
+                  const bit_lb: u32 = c.GO_CONTROLLER_BUTTON_LEFT_SHOULDER;
+                  const bit_rb: u32 = c.GO_CONTROLLER_BUTTON_RIGHT_SHOULDER;
+                  const pressed_x = (buttons & bit_x) != 0;
+                  const pressed_y = (buttons & bit_y) != 0;
+                  const pressed_lb = (buttons & bit_lb) != 0;
+                  const pressed_rb = (buttons & bit_rb) != 0;
+                  buttons &= ~(bit_x | bit_y | bit_lb | bit_rb);
+                  if (pressed_x) buttons |= bit_y;
+                  if (pressed_y) buttons |= bit_x;
+                  if (left_trigger > 0x4000) buttons |= bit_lb;
+                  if (right_trigger > 0x4000) buttons |= bit_rb;
+                  left_trigger = if (pressed_lb) std.math.maxInt(u16) else 0;
+                  right_trigger = if (pressed_rb) std.math.maxInt(u16) else 0;
+              }
+              if (!handle.stick_calibrated) calibrateSticks(handle);''')
+          patch(ctl, r'''        .left_trigger = trigger(handle, c.SDL_CONTROLLER_AXIS_TRIGGERLEFT),
+                  .right_trigger = trigger(handle, c.SDL_CONTROLLER_AXIS_TRIGGERRIGHT),''', r'''        .left_trigger = left_trigger,
+                  .right_trigger = right_trigger,''')
+
+          # --- Persistent settings: three new values, saved in settings.tsv and exported
+          # to the environment (setenv) where the stream code reads them live.
+          ps = "src/ui/persistent_settings.zig"
+          patch(ps, r'''pub const GameSettings = struct {''', r'''pub const Picture = enum {
+              fit,
+              stretch,
+              zoom,
+          };
+
+          pub const ButtonLayout = enum {
+              xbox,
+              labels,
+          };
+
+          pub const deadzone_choices = [_]u8{ 0, 5, 10, 15, 20, 25, 30 };
+
+          extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+          pub const GameSettings = struct {''')
+          patch(ps, r'''    smooth_video: bool = false,
+              games:''', r'''    smooth_video: bool = false,
+              picture: Picture = .stretch,
+              stick_deadzone: u8 = 15,
+              button_layout: ButtonLayout = .xbox,
+              games:''')
+          patch(ps, r'''    pub fn save(self: *const Store) !void {''', r'''    pub fn applyTuning(self: *const Store) void {
+                  var buffer: [8]u8 = undefined;
+                  const deadzone: [*:0]const u8 = if (std.fmt.bufPrintZ(&buffer, "{d}", .{self.stick_deadzone})) |text| text.ptr else |_| "15";
+                  _ = setenv("GREENOVERCAST_VIDEO_SCALE", @tagName(self.picture), 1);
+                  _ = setenv("GREENOVERCAST_STICK_DEADZONE", deadzone, 1);
+                  _ = setenv("GREENOVERCAST_BUTTON_LAYOUT", @tagName(self.button_layout), 1);
+              }
+
+              pub fn save(self: *const Store) !void {''')
+          patch(ps, r'''        try writer.print("smooth_video\t{d}\n", .{@intFromBool(self.smooth_video)});''', r'''        try writer.print("smooth_video\t{d}\n", .{@intFromBool(self.smooth_video)});
+                  try writer.print("picture\t{s}\n", .{@tagName(self.picture)});
+                  try writer.print("stick_deadzone\t{d}\n", .{self.stick_deadzone});
+                  try writer.print("button_layout\t{s}\n", .{@tagName(self.button_layout)});''')
+          patch(ps, r'''            } else if (std.mem.eql(u8, kind, "game")) {''', r'''            } else if (std.mem.eql(u8, kind, "picture")) {
+                          const value = fields.next() orelse continue;
+                          self.picture = std.meta.stringToEnum(Picture, value) orelse self.picture;
+                      } else if (std.mem.eql(u8, kind, "stick_deadzone")) {
+                          const value = fields.next() orelse continue;
+                          const parsed = std.fmt.parseUnsigned(u8, value, 10) catch continue;
+                          if (std.mem.indexOfScalar(u8, &deadzone_choices, parsed) != null) self.stick_deadzone = parsed;
+                      } else if (std.mem.eql(u8, kind, "button_layout")) {
+                          const value = fields.next() orelse continue;
+                          self.button_layout = std.meta.stringToEnum(ButtonLayout, value) orelse self.button_layout;
+                      } else if (std.mem.eql(u8, kind, "game")) {''')
+
+          # --- Apply saved values when the app starts.
+          patch("src/ui/handheld_ui.zig", r'''        std.debug.print("Artwork loading disabled: {s}\n", .{@errorName(err)});
+              c.go_controller_input_set_face_button_mode(''', r'''        std.debug.print("Artwork loading disabled: {s}\n", .{@errorName(err)});
+              stored.applyTuning();
+              std.debug.print("Settings: picture {s}, stick deadzone {d}, button layout {s}\n", .{
+                  @tagName(stored.picture), stored.stick_deadzone, @tagName(stored.button_layout),
+              });
+              c.go_controller_input_set_face_button_mode(''')
+
+          # --- Settings screen: three new rows for Xbox (rows a little shorter so 9 fit).
+          sv = "src/ui/settings_view.zig"
+          patch(sv, r'''const Row = enum {
+              face_buttons,''', r'''const Row = enum {
+              button_layout,
+              picture,
+              stick_deadzone,
+              face_buttons,''')
+          patch(sv, r'''        .xbox => &.{ .face_buttons, .artwork, .video_decoder, .smooth_video, .service, .sign_out },''',
+                    r'''        .xbox => &.{ .button_layout, .picture, .stick_deadzone, .face_buttons, .artwork, .video_decoder, .smooth_video, .service, .sign_out },''')
+          patch(sv, r'''    try std.testing.expectEqualSlices(Row, &.{ .face_buttons, .artwork, .video_decoder, .smooth_video, .service, .sign_out }, rowsFor(.xbox));''',
+                    r'''    try std.testing.expectEqualSlices(Row, &.{ .button_layout, .picture, .stick_deadzone, .face_buttons, .artwork, .video_decoder, .smooth_video, .service, .sign_out }, rowsFor(.xbox));''')
+          patch(sv, r'''const Action = enum {''', r'''fn cyclePicture(current: settings.Picture, adjustment: Adjustment) settings.Picture {
+              return switch (current) {
+                  .fit => if (adjustment == .increase) .stretch else .zoom,
+                  .stretch => if (adjustment == .increase) .zoom else .fit,
+                  .zoom => if (adjustment == .increase) .fit else .stretch,
+              };
+          }
+
+          fn adjustDeadzone(current: u8, adjustment: Adjustment) u8 {
+              const choices = settings.deadzone_choices;
+              const index = std.mem.indexOfScalar(u8, &choices, current) orelse return 15;
+              const offset: usize = if (adjustment == .decrease) choices.len - 1 else 1;
+              return choices[(index + offset) % choices.len];
+          }
+
+          const Action = enum {''')
+          patch(sv, r'''        .artwork => store.artwork_enabled = !store.artwork_enabled,''', r'''        .artwork => store.artwork_enabled = !store.artwork_enabled,
+                  .button_layout => store.button_layout = if (store.button_layout == .xbox) .labels else .xbox,
+                  .picture => store.picture = cyclePicture(store.picture, adjustment),
+                  .stick_deadzone => store.stick_deadzone = adjustDeadzone(store.stick_deadzone, adjustment),''')
+          patch(sv, r'''    store.save() catch std.debug.print("Settings could not be saved\n", .{});''', r'''    store.applyTuning();
+              store.save() catch std.debug.print("Settings could not be saved\n", .{});''')
+          patch(sv, r'''    for (rowsFor(provider), 0..) |row, index| {''', r'''    var deadzone_buffer: [16]u8 = undefined;
+              const deadzone_text: [*:0]const u8 = if (store.stick_deadzone == 0)
+                  "OFF"
+              else
+                  (std.fmt.bufPrintZ(&deadzone_buffer, "{d} PCT", .{store.stick_deadzone}) catch unreachable).ptr;
+
+              for (rowsFor(provider), 0..) |row, index| {''')
+          patch(sv, r'''            .artwork => .{ "GAME ARTWORK", if (store.artwork_enabled) "ON" else "OFF" },''', r'''            .artwork => .{ "GAME ARTWORK", if (store.artwork_enabled) "ON" else "OFF" },
+                      .button_layout => .{ "BUTTON LAYOUT", if (store.button_layout == .xbox) "XBOX POSITIONS" else "R36 LABELS" },
+                      .picture => .{ "PICTURE", switch (store.picture) {
+                          .fit => "FIT (BARS)",
+                          .stretch => "STRETCH",
+                          .zoom => "ZOOM",
+                      } },
+                      .stick_deadzone => .{ "STICK DEADZONE", deadzone_text },''')
+          patch(sv, r'''        .smooth_video => .{ "ON: FEWER SKIPS,", "MORE DELAY" },''', r'''        .smooth_video => .{ "ON: FEWER SKIPS,", "MORE DELAY" },
+                  .picture => .{ "STRETCH: NO BARS", "ZOOM: CROPS SIDES" },
+                  .stick_deadzone => .{ "RAISE IF THE", "STICK DRIFTS" },
+                  .button_layout => .{ "XBOX: BUTTONS", "MATCH XBOX PAD" },''')
+          patch(sv, r'''    return 78 + @as(c_int, @intCast(index)) * 42;''', r'''    return 78 + @as(c_int, @intCast(index)) * 38;''')
+          patch(sv, r'''        var rect = c.SDL_Rect{ .x = 18, .y = y, .w = 344, .h = 42 };''', r'''        var rect = c.SDL_Rect{ .x = 18, .y = y, .w = 344, .h = 38 };''')
+          patch(sv, r'''        var bar = c.SDL_Rect{ .x = 18, .y = y, .w = 5, .h = 42 };''', r'''        var bar = c.SDL_Rect{ .x = 18, .y = y, .w = 5, .h = 38 };''')
+          patch(sv, r'''    font.text(renderer, 348 - value_width, y + 22, 2, value, if (selected) style.accent() else style.muted());''', r'''    font.text(renderer, 348 - value_width, y + 20, 2, value, if (selected) style.accent() else style.muted());''')
+          print("settings patches OK")
 
       - name: Install build dependencies
         run: |
